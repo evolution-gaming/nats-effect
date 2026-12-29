@@ -1,4 +1,4 @@
-import com.typesafe.tools.mima.core.{Problem, ProblemFilters}
+import com.typesafe.tools.mima.core.{IncompatibleMethTypeProblem, Problem, ProblemFilters}
 import sbt.Test
 
 lazy val commonSettings = Seq(
@@ -67,7 +67,15 @@ lazy val jetstream = project
   )
   .dependsOn(core % "compile->compile;test->test")
 
-lazy val metrics = project.settings(commonSettings).dependsOn(core)
+lazy val metrics = project
+  .settings(commonSettings)
+  .settings(
+    Test / testFrameworks += TestFrameworks.WeaverTestCats,
+    mimaBinaryIssueFilters += ProblemFilters.exclude[IncompatibleMethTypeProblem](
+      "com.evolution.natseffect.SMetricsStatisticsCollector#Impl.this"
+    )
+  )
+  .dependsOn(core)
 
 lazy val logback = project.settings(commonSettings).dependsOn(core)
 
