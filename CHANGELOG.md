@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `SMetricsStatisticsCollector.multiclusterHistograms`, which registers `nats_read` and `nats_write` as histograms instead
+  of summaries.
+
 ### Fixed
 
 - The paced consume engine (`KeyValue.watchPaced` / `watchAllPaced`, `StreamContext.createOrderedPacedConsumer` /

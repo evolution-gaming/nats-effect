@@ -1,14 +1,17 @@
 package com.evolution.natseffect
 
+import cats.data.NonEmptyList
 import cats.effect.implicits.{effectResourceOps, monadCancelOps_}
 import cats.effect.std.MapRef
 import cats.syntax.all.*
 import cats.effect.{Async, Resource, Sync}
-import com.evolutiongaming.smetrics.{CollectorRegistry, LabelNames, LabelValues, Quantiles, Summary}
+import com.evolutiongaming.smetrics.{Buckets, CollectorRegistry, LabelNames, LabelValues, Quantiles}
 
 /** StatisticCollector implementation, based on SMetrics (https://github.com/evolution-gaming/smetrics)
   */
 object SMetricsStatisticsCollector {
+
+  private val DefaultSocketIoBuckets: Buckets = Buckets(NonEmptyList.of(8d, 64d, 256d, 1024d, 4096d, 16384d, 65536d))
 
   private trait GettableCounter[F[_]] {
     def inc(value: Long = 1L): F[Unit]
@@ -62,7 +65,36 @@ object SMetricsStatisticsCollector {
   def make[F[_]: Async](collectorRegistry: CollectorRegistry[F]): Resource[F, StatisticsCollector[F]] =
     multicluster(collectorRegistry).map(_.forCluster("default"))
 
+  /** Create a collector shared by several NATS connections, which are told apart by the `cluster` label. */
   def multicluster[F[_]: Async](collectorRegistry: CollectorRegistry[F]): Resource[F, StatisticsCollector.Multicluster[F]] =
+    multiclusterOf(collectorRegistry) { (name, help) =>
+      collectorRegistry
+        .summary(name, help, Quantiles.Default, LabelNames("cluster"))
+        .map { summary => (cluster: String) =>
+          val labelled = summary.labels(cluster) // resolved once per cluster, not on each observation
+          labelled.observe(_)
+        }
+    }
+
+  /** Same as `multicluster`, but with histograms instead of summaries. */
+  def multiclusterHistograms[F[_]: Async](
+    collectorRegistry: CollectorRegistry[F],
+    socketIoBuckets: Buckets = DefaultSocketIoBuckets
+  ): Resource[F, StatisticsCollector.Multicluster[F]] =
+    multiclusterOf(collectorRegistry) { (name, help) =>
+      collectorRegistry
+        .histogram(name, help, socketIoBuckets, LabelNames("cluster"))
+        .map { histogram => (cluster: String) =>
+          val labelled = histogram.labels(cluster) // resolved once per cluster, not on each observation
+          labelled.observe(_)
+        }
+    }
+
+  private def multiclusterOf[F[_]: Async](
+    collectorRegistry: CollectorRegistry[F]
+  )(
+    socketIoMetric: (String, String) => Resource[F, String => Double => F[Unit]]
+  ): Resource[F, StatisticsCollector.Multicluster[F]] =
     for {
       pingsCounter <- collectorRegistry.gettableCounter("nats_pings", "The total number of pings that have been sent from NATS connection")
       reconnectCounter <- collectorRegistry
@@ -95,18 +127,8 @@ object SMetricsStatisticsCollector {
         .gettableCounter("nats_flush", "The total number of outgoing message flushes by NATS connection")
       outstandingRequestsGauge <- collectorRegistry
         .gettableGauge("nats_outstanding_requests", "The count of outstanding requests from NATS connection")
-      readSummary <- collectorRegistry.summary(
-        "nats_read",
-        "The socket readings by NATS connection",
-        Quantiles.Default,
-        LabelNames("cluster")
-      )
-      writeSummary <- collectorRegistry.summary(
-        "nats_write",
-        "The socket writings by NATS connection",
-        Quantiles.Default,
-        LabelNames("cluster")
-      )
+      observeRead  <- socketIoMetric("nats_read", "The socket readings by NATS connection")
+      observeWrite <- socketIoMetric("nats_write", "The socket writings by NATS connection")
     } yield { (cluster: String) =>
       new Impl[F](
         incrementPingCount = pingsCounter.labels(cluster).inc(),
@@ -126,8 +148,8 @@ object SMetricsStatisticsCollector {
         incrementFlushCounter = flushCounterF.labels(cluster).inc(),
         incrementOutstandingRequests = outstandingRequestsGauge.labels(cluster).inc(),
         decrementOutstandingRequests = outstandingRequestsGauge.labels(cluster).dec(),
-        registerRead = readSummary.labels(cluster),
-        registerWrite = writeSummary.labels(cluster),
+        observeRead = observeRead(cluster),
+        observeWrite = observeWrite(cluster),
         pings = pingsCounter.labels(cluster).get,
         reconnects = reconnectCounter.labels(cluster).get,
         droppedCount = droppedCounter.labels(cluster).get,
@@ -165,8 +187,8 @@ object SMetricsStatisticsCollector {
     val incrementFlushCounter: F[Unit],
     val incrementOutstandingRequests: F[Unit],
     val decrementOutstandingRequests: F[Unit],
-    registerRead: Summary[F],
-    registerWrite: Summary[F],
+    observeRead: Double => F[Unit],
+    observeWrite: Double => F[Unit],
     val pings: F[Long],
     val reconnects: F[Long],
     val droppedCount: F[Long],
@@ -186,7 +208,7 @@ object SMetricsStatisticsCollector {
   ) extends StatisticsCollector[F] {
     override def incrementInBytes(bytes: Long): F[Unit]  = incrementInBytes.inc(bytes)
     override def incrementOutBytes(bytes: Long): F[Unit] = incrementOutBytes.inc(bytes)
-    override def registerRead(bytes: Long): F[Unit]      = registerRead.observe(bytes.toDouble)
-    override def registerWrite(bytes: Long): F[Unit]     = registerWrite.observe(bytes.toDouble)
+    override def registerRead(bytes: Long): F[Unit]      = observeRead(bytes.toDouble)
+    override def registerWrite(bytes: Long): F[Unit]     = observeWrite(bytes.toDouble)
   }
 }
